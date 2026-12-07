@@ -8271,7 +8271,9 @@ ARENA_PREMIUM_PANEL_TEXT = (
     "- An exclusive role icon for your team role\n"
     "- An awesome gradient on your team role\n"
     "- You get your team emoji available for Discord use\n"
-    "- A private channel\n"
+    "- Access to premium channels\n"
+    "- Access to quick support from staff\n"
+    "- Additional permissions (image, gif etc)\n"
     "- More stuff will be added over time!"
 )
 
