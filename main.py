@@ -1187,6 +1187,19 @@ def member_has_premium_role(member: discord.Member) -> bool:
     return any(_is_premium_granting_role(role) for role in member.roles)
 
 
+def team_has_premium_member(guild: discord.Guild, info: dict) -> bool:
+    """True if the team's leader or ANY of its members holds the premium role — that's enough
+    to unlock premium for the whole team (the leader then gets /premiumteamsettings)."""
+    ids = set(info.get("members", []))
+    if info.get("leader_id") is not None:
+        ids.add(info["leader_id"])
+    for uid in ids:
+        member = guild.get_member(uid)
+        if member is not None and member_has_premium_role(member):
+            return True
+    return False
+
+
 def has_premium_access(member: discord.Member) -> bool:
     return member_has_premium_role(member) or has_staff_role(member)
 
@@ -1216,10 +1229,8 @@ def build_team_welcome_message(user_id: int, role_id: int) -> str:
         f"Hello <@{user_id}> !\n"
         f"You are now, the leader of <@&{role_id}> .\n"
         f"**__List of commands:__**\n"
-        f"`/invite`\n"
         f"`/changeteamsettings`\n"
-        f"`/premiumteamsettings`\n"
-        f"`/leaderpromote`"
+        f"`/premiumteamsettings`"
     )
 
 
@@ -2179,7 +2190,7 @@ class TournamentAdminPanelView(discord.ui.View):
       resets every team's sign-up list in the DB, and purges
       TOURNAMENT_CLEAR_PURGE_CHANNEL_ID — ready for the next tournament cycle. It does NOT
       touch any team's sign-up sticky message; those are only posted/refreshed via the
-      dropdowns above, or removed via /deletetournamentsignups."""
+      dropdowns above, """
 
     def __init__(self, teams: dict | None = None):
         super().__init__(timeout=None)
@@ -2757,7 +2768,7 @@ class ConfirmDeleteTeamView(discord.ui.View):
         await interaction.response.edit_message(content="Cancelled — team not deleted.", view=self)
 
 
-# ---------- Confirmation view for /leaderpromote ----------
+# ---------- Confirmation view for the leaderpromote option of /changeteamsettings ----------
 class ConfirmLeaderPromoteView(discord.ui.View):
     def __init__(self, invoker_id: int, team_name: str, new_leader_id: int, guild: discord.Guild):
         super().__init__(timeout=60)
@@ -4374,7 +4385,7 @@ async def before_message_leaderboard_rollover_loop():
 # ALL-TIME MESSAGE LEADERBOARD — same idea as the weekly one above,
 # but counts every non-bot message sent anywhere in the guild and
 # never resets. Selectable via the `select` option on /messageleaderboard and
-# /messages, plus /syncglobalmessages to rescan the whole server's history.
+# /messages.
 # ============================================================
 
 def record_overall_message(user_id: int) -> None:
@@ -5012,130 +5023,6 @@ async def messageleaderboard(interaction: discord.Interaction, select: Literal["
     )
 
 
-@bot.tree.command(
-    name="syncmessages",
-    description="(Staff) Rebuild this week's message counts by rescanning channel history since the last reset",
-)
-async def syncmessages(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-
-    if not has_staff_role(interaction.user):
-        await interaction.followup.send("You don't have permission to use this command.", ephemeral=True)
-        return
-
-    # Only the designated tracking channel counts now — mirrors what on_message does live,
-    # so a resync can't reintroduce counts from every other channel in the server.
-    guild = interaction.guild
-    if guild is None:
-        await interaction.followup.send("This command can only be used in a server.", ephemeral=True)
-        return
-
-    tracked_channel = guild.get_channel(MESSAGE_LEADERBOARD_TRACKED_CHANNEL_ID)
-    if tracked_channel is None:
-        await interaction.followup.send(
-            "Couldn't find the tracked channel — check MESSAGE_LEADERBOARD_TRACKED_CHANNEL_ID.",
-            ephemeral=True,
-        )
-        return
-
-    # The boundary is this week's currently-in-effect Sunday-23:59-UTC reset — i.e. "last
-    # Sunday 23:59" relative to right now, same boundary record_message_for_leaderboard uses.
-    boundary = _message_leaderboard_reset_boundary(discord.utils.utcnow())
-
-    channels_to_scan: list = [tracked_channel]
-    channels_to_scan.extend(getattr(tracked_channel, "threads", []))
-    try:
-        async for thread in tracked_channel.archived_threads(limit=None):
-            channels_to_scan.append(thread)
-    except (discord.Forbidden, discord.HTTPException, AttributeError):
-        pass
-
-    counts: dict[int, int] = {}
-    last_counted_at: dict[int, datetime] = {}  # mirrors the live 5s-per-user spam gate
-    scanned_channels = 0
-    skipped_channels = 0
-    total_messages = 0
-
-    for channel in channels_to_scan:
-        try:
-            async for message in channel.history(after=boundary, limit=None, oldest_first=True):
-                if message.author.bot:
-                    continue
-                last = last_counted_at.get(message.author.id)
-                if last is not None and (message.created_at - last).total_seconds() < MESSAGE_COUNT_SPAM_COOLDOWN_SECONDS:
-                    continue
-                last_counted_at[message.author.id] = message.created_at
-                counts[message.author.id] = counts.get(message.author.id, 0) + 1
-                total_messages += 1
-            scanned_channels += 1
-        except (discord.Forbidden, discord.HTTPException):
-            skipped_channels += 1
-            continue
-
-    global _message_leaderboard_period_start, _message_leaderboard_dirty
-    _message_leaderboard_counts.clear()
-    _message_leaderboard_counts.update(counts)
-    _message_leaderboard_period_start = boundary
-    _message_leaderboard_dirty = True
-    save_message_leaderboard_db()
-    await backup_message_leaderboard_to_log_channel()
-
-    await interaction.followup.send(
-        f"✅ Resynced weekly message counts from <t:{int(boundary.timestamp())}:f> — "
-        f"scanned {scanned_channels} channel(s)/thread(s) ({skipped_channels} skipped due to missing access), "
-        f"counted {total_messages:,} messages across {len(counts)} member(s).",
-        ephemeral=True,
-    )
-
-
-@bot.tree.command(
-    name="changemessagetracking",
-    description="(Staff) Manually add or remove weekly tracked messages for a user",
-)
-@app_commands.describe(
-    user="The member whose weekly message count to adjust",
-    add="Number of messages to add to their count",
-    remove="Number of messages to remove from their count",
-)
-async def changemessagetracking(
-    interaction: discord.Interaction,
-    user: discord.Member | None = None,
-    add: app_commands.Range[int, 1, None] | None = None,
-    remove: app_commands.Range[int, 1, None] | None = None,
-):
-    if not isinstance(interaction.user, discord.Member) or not has_staff_role(interaction.user):
-        await interaction.response.send_message("You don't have permission to use this command.", ephemeral=True)
-        return
-
-    if user is None:
-        await interaction.response.send_message("Please specify a `user`.", ephemeral=True)
-        return
-
-    if (add is None) == (remove is None):  # neither given, or both given
-        await interaction.response.send_message(
-            "Please provide exactly one of `add` or `remove`.", ephemeral=True
-        )
-        return
-
-    global _message_leaderboard_dirty
-    current = _message_leaderboard_counts.get(user.id, 0)
-    if add is not None:
-        new_count = current + add
-        action_desc = f"Added **{add}**"
-    else:
-        new_count = max(0, current - remove)
-        action_desc = f"Removed **{remove}**"
-
-    _message_leaderboard_counts[user.id] = new_count
-    _message_leaderboard_dirty = True
-    save_message_leaderboard_db()
-    await backup_message_leaderboard_to_log_channel()
-
-    await interaction.response.send_message(
-        f"{action_desc} tracked message(s) for {user.mention}. New weekly count: **{new_count}**."
-    )
-
-
 # ---------- Personal message-rank card (/messages) ----------
 RANK_CARD_CANVAS_WIDTH = 1000
 RANK_CARD_CANVAS_HEIGHT = 600
@@ -5465,101 +5352,6 @@ async def messages_command(
 
     file = discord.File(io.BytesIO(image_bytes), filename="messages.png")
     await interaction.followup.send(file=file)
-
-
-@bot.tree.command(
-    name="syncglobalmessages",
-    description="(Staff) Rebuild all-time message counts by rescanning as much of the server's history as possible",
-)
-async def syncglobalmessages(interaction: discord.Interaction):
-    if not isinstance(interaction.user, discord.Member) or not has_staff_role(interaction.user):
-        await interaction.response.send_message("You don't have permission to use this command.", ephemeral=True)
-        return
-
-    guild = interaction.guild
-    if guild is None:
-        await interaction.response.send_message("This command can only be used in a server.", ephemeral=True)
-        return
-
-    await interaction.response.defer()
-
-    # Every channel that can hold messages: text channels, forum posts, and both active +
-    # archived threads off of them — as much of the server's history as the API exposes.
-    channels_to_scan: list = list(guild.text_channels)
-    for text_channel in guild.text_channels:
-        channels_to_scan.extend(text_channel.threads)
-        try:
-            async for thread in text_channel.archived_threads(limit=None):
-                channels_to_scan.append(thread)
-        except (discord.Forbidden, discord.HTTPException):
-            pass
-    for forum in getattr(guild, "forums", []):
-        channels_to_scan.extend(forum.threads)
-        try:
-            async for thread in forum.archived_threads(limit=None):
-                channels_to_scan.append(thread)
-        except (discord.Forbidden, discord.HTTPException):
-            pass
-
-    total_channels = len(channels_to_scan)
-    # Progress is posted as a normal channel message rather than an interaction followup edit
-    # — the interaction token only stays valid 15 minutes, and scanning full history across
-    # every channel in an active server can easily take far longer than that.
-    await interaction.followup.send(
-        f"Starting a full-history resync across {total_channels} channel(s)/thread(s) — progress below."
-    )
-    progress_msg = await interaction.channel.send(f"Scanning 0/{total_channels} channel(s)...")
-
-    counts: dict[int, int] = {}
-    last_counted_at: dict[int, datetime] = {}  # mirrors the live 5s-per-user spam gate
-    scanned_channels = 0
-    skipped_channels = 0
-    total_messages = 0
-
-    for channel in channels_to_scan:
-        try:
-            async for message in channel.history(limit=None, oldest_first=True):
-                if message.author.bot:
-                    continue
-                last = last_counted_at.get(message.author.id)
-                if last is not None and (message.created_at - last).total_seconds() < MESSAGE_COUNT_SPAM_COOLDOWN_SECONDS:
-                    continue
-                last_counted_at[message.author.id] = message.created_at
-                counts[message.author.id] = counts.get(message.author.id, 0) + 1
-                total_messages += 1
-            scanned_channels += 1
-        except (discord.Forbidden, discord.HTTPException):
-            skipped_channels += 1
-            continue
-        except Exception as e:
-            print(f"syncglobalmessages: error scanning channel {getattr(channel, 'id', '?')}: {e!r}")
-            skipped_channels += 1
-            continue
-
-        try:
-            await progress_msg.edit(
-                content=(
-                    f"Scanning {scanned_channels + skipped_channels}/{total_channels} channel(s)... "
-                    f"{total_messages:,} messages counted so far."
-                )
-            )
-        except Exception as e:
-            print(f"syncglobalmessages: progress edit failed: {e!r}")
-
-    global _overall_message_dirty
-    _overall_message_counts.clear()
-    _overall_message_counts.update(counts)
-    _overall_message_dirty = True
-    save_overall_message_db()
-    await backup_overall_message_to_log_channel()
-
-    await progress_msg.edit(
-        content=(
-            "✅ All-time message resync complete.\n"
-            f"Scanned {scanned_channels} channel(s)/thread(s) ({skipped_channels} skipped due to missing access).\n"
-            f"Counted {total_messages:,} messages across {len(counts)} member(s)."
-        )
-    )
 
 
 # ============================================================
@@ -6042,9 +5834,9 @@ async def progressbackfill(interaction: discord.Interaction, weeks: app_commands
 # ---------- /activitychart: full server activity/analytics report ----------
 _ACTIVITYCHART_TEAM_COMMANDS = {
     "createteam", "teammembers", "invite", "requestteam", "startscrim", "leaveteam",
-    "forceadd", "forcekick", "setcoleader", "staffleaderpromote", "leaderpromote",
-    "changeteamsettings", "staffchangesetting", "bypassteamlimit", "premiumteamsettings",
-    "cleanuporphanteams", "syncteammembers", "globalteammessage",
+    "staffleaderpromote",
+    "changeteamsettings", "staffchangesetting", "premiumteamsettings",
+    "syncteammembers", "globalteammessage",
 }
 
 
@@ -6190,7 +5982,7 @@ _ACTIVITYCHART_ADVICE = {
     "co_leader": lambda c: (
         "Most teams have no co-leader",
         f"Only **{c['co_leader_count']:,}** of {c['num_teams']:,} teams ({c['co_leader_pct']:.1f}%) has "
-        f"appointed a co-leader with `/setcoleader`. Without one, a team goes quiet the moment its leader "
+        f"appointed a co-leader with `/changeteamsettings`. Without one, a team goes quiet the moment its leader "
         f"disappears — encourage leaders to set one, especially on larger or premium teams.",
     ),
     "tickets": lambda c: (
@@ -6424,8 +6216,7 @@ async def activitychart(interaction: discord.Interaction):
 
     premium_team_count = 0
     for info in teams.values():
-        leader = guild.get_member(info.get("leader_id"))
-        if leader and member_has_premium_role(leader):
+        if team_has_premium_member(guild, info):
             premium_team_count += 1
 
     # Size distribution relative to the member cap, so staff can see at a glance whether
@@ -6812,11 +6603,9 @@ async def teammembers_team_autocomplete(interaction: discord.Interaction, curren
     ][:25]
 
 
-@bot.tree.command(name="invite", description="Invite a user to your team (leader or co-leader)")
-@app_commands.describe(user="The user to invite")
-async def invite(interaction: discord.Interaction, user: discord.Member):
-    await interaction.response.defer(ephemeral=True)
-
+async def _team_invite(interaction: discord.Interaction, user: discord.Member) -> None:
+    """Invite a user to your team (leader or co-leader). Used by /changeteamsettings; the
+    interaction has already been deferred there."""
     db = load_db()
     team_key = find_team_by_leader_or_coleader(db["teams"], interaction.user.id)
     if not team_key:
@@ -7153,56 +6942,13 @@ async def leaveteam(interaction: discord.Interaction):
     await interaction.followup.send(f"You left **{team_key}**.", ephemeral=True)
 
 
-@bot.tree.command(
-    name="forcekick",
-    description="(Staff) Remove a member from their team immediately, no leave cooldown applies",
-)
-@app_commands.describe(member="The member to force-kick from their current team")
-async def forcekick(interaction: discord.Interaction, member: discord.Member):
-    await interaction.response.defer(ephemeral=True)
-
-    if not has_staff_role(interaction.user):
-        await interaction.followup.send("You don't have permission to use this command.", ephemeral=True)
-        return
-
-    db = load_db()
-    team_key = find_team_by_member(db["teams"], member.id)
-    if not team_key:
-        await interaction.followup.send(f"{member.mention} isn't on a team.", ephemeral=True)
-        return
-
-    info = db["teams"][team_key]
-    if member.id == info.get("leader_id"):
-        await interaction.followup.send(
-            f"{member.mention} leads **{team_key}** — use `/staffchangesetting delete:True` if you "
-            f"want to remove the team entirely.",
-            ephemeral=True,
-        )
-        return
-
-    await perform_team_kick(
-        db, team_key, member.id, interaction.guild, reason=f"Force-kicked from team by staff member {interaction.user}"
-    )
-
-    await interaction.followup.send(f"Force-removed {member.mention} from **{team_key}**.", ephemeral=True)
-
-
-# Extra user allowed to use /forceadd even without the staff role.
+# Extra user allowed to use /staffchangesetting's `add` option even without the staff role.
 FORCEADD_EXTRA_USER_ID = 1221101672902693005
 
 
-@bot.tree.command(
-    name="forceadd",
-    description="(Staff) Force-add a member to a team, bypassing invites, the member cap, and the join cooldown",
-)
-@app_commands.describe(team="Team to add the member to", user="The member to add")
-async def forceadd(interaction: discord.Interaction, team: str, user: discord.Member):
-    await interaction.response.defer(ephemeral=True)
-
-    if not (has_staff_role(interaction.user) or interaction.user.id == FORCEADD_EXTRA_USER_ID):
-        await interaction.followup.send("You don't have permission to use this command.", ephemeral=True)
-        return
-
+async def _staff_force_add(interaction: discord.Interaction, team: str, user: discord.Member) -> None:
+    """Force-add a member to a team, bypassing invites, the member cap and the join cooldown.
+    Used by /staffchangesetting (which has already deferred and checked permissions)."""
     db = load_db()
     team_key = find_team_key_ci(db["teams"], team)
     if not team_key:
@@ -7219,8 +6965,8 @@ async def forceadd(interaction: discord.Interaction, team: str, user: discord.Me
             await interaction.followup.send(f"{user.mention} is already on **{team_key}**.", ephemeral=True)
         else:
             await interaction.followup.send(
-                f"{user.mention} is already on **{existing_team}** — use `/forcekick` to remove them "
-                f"from it first.",
+                f"{user.mention} is already on **{existing_team}** — kick them from it first with "
+                f"the `kick` option of `/staffchangesetting`.",
                 ephemeral=True,
             )
         return
@@ -7268,7 +7014,7 @@ async def team_name_autocomplete(interaction: discord.Interaction, current: str)
 
 @bot.tree.command(
     name="staffchangesetting",
-    description="(Staff) Change a team's name, colour, or icon, kick a member, or delete it",
+    description="(Staff) Manage a team: settings, kick, add, promote leader, or delete",
 )
 @app_commands.describe(
     team="Team to modify",
@@ -7277,6 +7023,8 @@ async def team_name_autocomplete(interaction: discord.Interaction, current: str)
     changecolour="New hex colour for the team's role, e.g. #5865F2",
     changeicon="New single standard emoji for the team (no custom server emojis)",
     kick="A member of the team to remove",
+    add="A member to force-add to the team (bypasses invites, the member cap and the join cooldown)",
+    promote="A team member to promote to leader (the current leader is demoted to a regular member)",
 )
 async def staffchangesetting(
     interaction: discord.Interaction,
@@ -7286,11 +7034,26 @@ async def staffchangesetting(
     changecolour: str = None,
     changeicon: str = None,
     kick: discord.Member = None,
+    add: discord.Member = None,
+    promote: discord.Member = None,
 ):
     await interaction.response.defer(ephemeral=True)
 
-    if not has_staff_role(interaction.user):
+    only_extras = (add is not None or promote is not None) and not any(
+        [delete, changename, changecolour, changeicon, kick]
+    )
+    extra_user_ok = interaction.user.id == FORCEADD_EXTRA_USER_ID and only_extras and promote is None
+    if not (has_staff_role(interaction.user) or extra_user_ok):
         await interaction.followup.send("You don't have permission to use this command.", ephemeral=True)
+        return
+
+    # Force-add and promote run first, each on its own freshly-loaded db; the settings code
+    # below loads the db afterwards, so it always sees their changes.
+    if add is not None:
+        await _staff_force_add(interaction, team, add)
+    if promote is not None:
+        await _staff_leader_promote(interaction, team, promote)
+    if only_extras:
         return
 
     db = load_db()
@@ -7321,6 +7084,13 @@ async def staffchangesetting(
 
     if kick is not None and kick.id not in info.get("members", []):
         await interaction.followup.send(f"{kick.mention} isn't a member of **{team_key}**.", ephemeral=True)
+        return
+    if kick is not None and kick.id == info.get("leader_id"):
+        await interaction.followup.send(
+            f"{kick.mention} leads **{team_key}** — use `delete:True` to remove the team entirely, "
+            f"or use the `promote` option to give it a new leader first.",
+            ephemeral=True,
+        )
         return
 
     if changename and changename.lower() != team_key.lower() and find_team_key_ci(db["teams"], changename):
@@ -7450,56 +7220,6 @@ async def staffchangesetting(
 
 
 staffchangesetting.autocomplete("team")(team_name_autocomplete)
-forceadd.autocomplete("team")(team_name_autocomplete)
-
-
-@bot.tree.command(
-    name="bypassteamlimit",
-    description="(Staff) Let a team exceed the normal 10-member cap",
-)
-@app_commands.describe(
-    team="Team to update",
-    enabled="Whether the team can exceed the normal member cap (default: True)",
-)
-async def bypassteamlimit(interaction: discord.Interaction, team: str, enabled: bool = True):
-    await interaction.response.defer(ephemeral=True)
-
-    if not has_staff_role(interaction.user):
-        await interaction.followup.send("You don't have permission to use this command.", ephemeral=True)
-        return
-
-    db = load_db()
-    team_key = find_team_key_ci(db["teams"], team)
-    if not team_key:
-        await interaction.followup.send("No team found with that name.", ephemeral=True)
-        return
-
-    info = db["teams"][team_key]
-    info["bypass_member_limit"] = enabled
-    save_db(db)
-    await backup_db_to_log_channel()
-
-    await log_team_event(
-        "🔧 Member Cap Bypass Toggled",
-        colour=discord.Colour.blue(),
-        fields=[
-            ("Team", team_key, True),
-            ("Bypass Enabled", str(enabled), True),
-            ("Changed By", f"{interaction.user.mention} (`{interaction.user.id}`)", True),
-        ],
-    )
-
-    if enabled:
-        await interaction.followup.send(
-            f"✅ **{team_key}** can now have more than {MAX_TEAM_MEMBERS} members.", ephemeral=True
-        )
-    else:
-        await interaction.followup.send(
-            f"✅ **{team_key}** is back to the normal {MAX_TEAM_MEMBERS}-member cap.", ephemeral=True
-        )
-
-
-bypassteamlimit.autocomplete("team")(team_name_autocomplete)
 
 
 @bot.tree.command(
@@ -7539,68 +7259,6 @@ async def cleanup(interaction: discord.Interaction):
     await interaction.followup.send(
         f"Found **{len(solo_teams)}** team(s) with only the leader on them:\n" + "\n".join(lines) +
         "\n\nDelete them (role, channel, and database entry)? This can't be undone.",
-        view=view,
-        ephemeral=True,
-    )
-
-
-@bot.tree.command(
-    name="cleanuporphanteams",
-    description="(Staff) Delete channels/roles in the team category that have no matching database entry",
-)
-async def cleanuporphanteams(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-
-    if not has_staff_role(interaction.user):
-        await interaction.followup.send("You don't have permission to use this command.", ephemeral=True)
-        return
-
-    categories = []
-    for cat_id in (TEAM_CATEGORY_ID, TEAM_CATEGORY_OVERFLOW_ID):
-        cat = interaction.guild.get_channel(cat_id)
-        if cat is not None and isinstance(cat, discord.CategoryChannel):
-            categories.append(cat)
-
-    if not categories:
-        await interaction.followup.send("Couldn't find either team category.", ephemeral=True)
-        return
-
-    db = load_db()
-    known_channel_ids = {info["channel_id"] for info in db["teams"].values()}
-
-    orphans = []  # list of (channel, role_or_None)
-    for category in categories:
-        for channel in category.channels:
-            if channel.id in known_channel_ids:
-                continue
-            linked_role = None
-            for target, overwrite in channel.overwrites.items():
-                if isinstance(target, discord.Role) and target.id != interaction.guild.default_role.id:
-                    allow, _deny = overwrite.pair()
-                    if allow.view_channel:
-                        linked_role = target
-                        break
-            orphans.append((channel, linked_role))
-
-    if not orphans:
-        await interaction.followup.send(
-            "No orphaned team channels found — everything in both team categories matches the database.",
-            ephemeral=True,
-        )
-        return
-
-    preview_limit = 20
-    lines = []
-    for channel, role in orphans[:preview_limit]:
-        role_part = f" + role **{role.name}**" if role else " (no linked role found)"
-        lines.append(f"• {channel.mention}{role_part}")
-    if len(orphans) > preview_limit:
-        lines.append(f"…and {len(orphans) - preview_limit} more")
-
-    view = ConfirmCleanupView(interaction.user.id, orphans)
-    await interaction.followup.send(
-        f"Found **{len(orphans)}** channel(s) across both team categories with no matching "
-        f"database entry:\n" + "\n".join(lines) + "\n\nDelete them (and their linked roles)? This can't be undone.",
         view=view,
         ephemeral=True,
     )
@@ -8403,7 +8061,7 @@ async def audit_premium_teams() -> None:
             except discord.HTTPException:
                 leader = None  # left the server, or otherwise unresolvable — treat as no access
 
-        has_premium_role = leader is not None and member_has_premium_role(leader)
+        has_premium_role = (leader is not None and member_has_premium_role(leader)) or team_has_premium_member(guild, info)
         if has_premium_role:
             continue
 
@@ -8411,7 +8069,7 @@ async def audit_premium_teams() -> None:
         try:
             await disable_team_premium(
                 guild, team_key, info,
-                reason="Team leader no longer holds a premium role (checked on startup)",
+                reason="No one on the team holds the premium role any more (checked on startup)",
             )
         except Exception as e:
             print(f"[ERROR] Failed to downgrade premium for {team_key} on startup: {e}")
@@ -8456,13 +8114,15 @@ async def on_member_update(before: discord.Member, after: discord.Member):
         return  # nothing relevant changed
 
     db = load_db()
-    team_key = find_team_by_leader(db["teams"], after.id)
+    team_key = find_team_by_member(db["teams"], after.id) or find_team_by_leader(db["teams"], after.id)
     if not team_key:
         return
 
     info = db["teams"][team_key]
     if not info.get("premium"):
         return  # team never had premium styling applied — nothing to revert
+    if team_has_premium_member(after.guild, info):
+        return  # another team member still holds premium, so the team keeps it
 
     info["premium"] = False
     save_db(db)
@@ -8470,7 +8130,7 @@ async def on_member_update(before: discord.Member, after: discord.Member):
 
     try:
         await disable_team_premium(
-            after.guild, team_key, info, reason=f"{after} lost their premium role — team downgraded"
+            after.guild, team_key, info, reason=f"{after} lost their premium role and no one else on the team has it — team downgraded"
         )
     except Exception as e:
         print(f"[ERROR] Failed to downgrade premium for {team_key}: {e}")
@@ -8533,71 +8193,6 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
         await member.remove_roles(role, reason="Un-reacted from the Staff Games schedule-ping panel")
     except discord.HTTPException as e:
         print(f"[schedule-ping] Failed to remove role from {payload.user_id}: {e}")
-
-
-@bot.tree.command(
-    name="syncinvites",
-    description="(Staff) Rebuild the invite database by rescanning the Invite Tracker channel's history",
-)
-async def syncinvites(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-
-    if not has_staff_role(interaction.user):
-        await interaction.followup.send("You don't have permission to use this command.", ephemeral=True)
-        return
-
-    channel = interaction.guild.get_channel(INVITE_TRACKER_CHANNEL_ID) or bot.get_channel(
-        INVITE_TRACKER_CHANNEL_ID
-    )
-    if channel is None:
-        try:
-            channel = await bot.fetch_channel(INVITE_TRACKER_CHANNEL_ID)
-        except discord.HTTPException:
-            await interaction.followup.send(
-                "Couldn't find the invite tracker channel — check INVITE_TRACKER_CHANNEL_ID.", ephemeral=True
-            )
-            return
-
-    db = {"invited_users": {}, "last_processed_message_id": None}
-    processed_messages = 0
-    matched_events = 0
-    last_message_id = None
-
-    try:
-        async for message in channel.history(limit=None, oldest_first=True):
-            if not message.author.bot:
-                continue
-            timestamp = message.created_at.isoformat()
-            found_any = False
-            for line in message.content.split("\n"):
-                parsed = parse_invite_tracker_line(line)
-                if parsed:
-                    apply_invite_event(db, parsed, timestamp, message.id, interaction.guild)
-                    matched_events += 1
-                    found_any = True
-            if found_any:
-                processed_messages += 1
-            last_message_id = message.id
-    except discord.Forbidden:
-        await interaction.followup.send(
-            "I don't have permission to read that channel's history.", ephemeral=True
-        )
-        return
-    except discord.HTTPException as e:
-        await interaction.followup.send(f"Couldn't read the invite tracker channel: {e}", ephemeral=True)
-        return
-
-    db["last_processed_message_id"] = last_message_id
-    save_invite_db(db)
-    await backup_invite_db_to_log_channel()
-
-    await interaction.followup.send(
-        f"✅ Rebuilt the invite database from {channel.mention} — matched {matched_events} join/leave "
-        f"event(s) across {processed_messages} message(s), now tracking {len(db['invited_users'])} "
-        f"invited member(s). Backed up to <#{INVITE_LOG_CHANNEL_ID}>.",
-        ephemeral=True,
-    )
-
 
 
 class BuyArenaPremiumView(discord.ui.LayoutView):
@@ -8691,12 +8286,25 @@ async def premiumteamsettings(
 ):
     await interaction.response.defer(ephemeral=True)
 
-    if not has_premium_access(interaction.user):
-        await interaction.followup.send("You don't have permission to use this command.", ephemeral=True)
-        return
-
     db = load_db()
     team_key = find_team_by_leader_or_coleader(db["teams"], interaction.user.id)
+
+    # Access: your own premium role (or staff), OR you're the team leader and anyone on your
+    # team (leader included) holds the premium role.
+    team_info = db["teams"].get(team_key) if team_key else None
+    leader_with_team_premium = (
+        team_info is not None
+        and team_info.get("leader_id") == interaction.user.id
+        and team_has_premium_member(interaction.guild, team_info)
+    )
+    if not (has_premium_access(interaction.user) or leader_with_team_premium):
+        await interaction.followup.send(
+            "You need Arena Premium to use this command — either you or a member of your team "
+            "(if you're the team leader) must have it.",
+            ephemeral=True,
+        )
+        return
+
     if not team_key:
         await interaction.followup.send("You must be a team leader or co-leader to use this command.", ephemeral=True)
         return
@@ -8852,7 +8460,7 @@ async def premiumteamsettings(
 
 @bot.tree.command(
     name="changeteamsettings",
-    description="Change your team's name, colour, or icon, kick a member, or delete it (leader/co-leader)",
+    description="Manage your team: settings, invite, kick, co-leader, promote, or delete (leader/co-leader)",
 )
 @app_commands.describe(
     delete="Delete your team — removes the role, channel, and database entry (leader only, can't be undone)",
@@ -8860,6 +8468,10 @@ async def premiumteamsettings(
     changecolour="New hex colour for the team's role, e.g. #5865F2",
     changeicon="New single standard emoji for the team (no custom server emojis)",
     kick="A member of your team to remove (co-leaders can't kick the leader)",
+    invite="A user to invite to your team (leader or co-leader)",
+    setcoleader="A team member to make co-leader (leader only)",
+    removecoleader="Remove your team's current co-leader (leader only)",
+    leaderpromote="A team member to promote to leader — you'll be demoted (leader only)",
 )
 async def changeteamsettings(
     interaction: discord.Interaction,
@@ -8868,8 +8480,26 @@ async def changeteamsettings(
     changecolour: str = None,
     changeicon: str = None,
     kick: discord.Member = None,
+    invite: discord.Member = None,
+    setcoleader: discord.Member = None,
+    removecoleader: bool = False,
+    leaderpromote: discord.Member = None,
 ):
     await interaction.response.defer(ephemeral=True)
+
+    # Invite / co-leader / promote actions run first, each on its own freshly-loaded db, so the
+    # settings code below (which loads the db afterwards) always sees their changes.
+    extras_given = invite is not None or setcoleader is not None or removecoleader or leaderpromote is not None
+    if invite is not None:
+        await _team_invite(interaction, invite)
+    if setcoleader is not None:
+        await _team_set_coleader(interaction, setcoleader)
+    elif removecoleader:
+        await _team_set_coleader(interaction, None)
+    if leaderpromote is not None:
+        await _team_leader_promote(interaction, leaderpromote)
+    if extras_given and not any([delete, changename, changecolour, changeicon, kick]):
+        return
 
     db = load_db()
     team_key = find_team_by_leader_or_coleader(db["teams"], interaction.user.id)
@@ -8896,7 +8526,8 @@ async def changeteamsettings(
     if not any([changename, changecolour, changeicon, kick]):
         await interaction.followup.send(
             "You didn't specify anything to change. Provide `changename`, `changecolour`, "
-            "`changeicon`, `kick`, or set `delete:` to True.",
+            "`changeicon`, `kick`, `invite`, `setcoleader`, `removecoleader`, `leaderpromote`, "
+            "or set `delete:` to True.",
             ephemeral=True,
         )
         return
@@ -9040,16 +8671,9 @@ async def changeteamsettings(
     await interaction.followup.send(message, ephemeral=True)
 
 
-@bot.tree.command(
-    name="setcoleader",
-    description="Set or clear your team's co-leader (leader only)",
-)
-@app_commands.describe(
-    user="The member to make co-leader (must already be on your team) — omit to remove the current co-leader"
-)
-async def setcoleader(interaction: discord.Interaction, user: discord.Member = None):
-    await interaction.response.defer(ephemeral=True)
-
+async def _team_set_coleader(interaction: discord.Interaction, user: discord.Member | None) -> None:
+    """Set (or, with user=None, clear) your team's co-leader — leader only. Used by
+    /changeteamsettings; the interaction has already been deferred there."""
     db = load_db()
     team_key = find_team_by_leader(db["teams"], interaction.user.id)
     if not team_key:
@@ -9131,14 +8755,9 @@ async def setcoleader(interaction: discord.Interaction, user: discord.Member = N
 
 
 # ---------- Leader promotion commands ----------
-@bot.tree.command(
-    name="leaderpromote",
-    description="Promote a member of your team to leader (leader only)",
-)
-@app_commands.describe(member="The team member to promote to leader")
-async def leaderpromote(interaction: discord.Interaction, member: discord.Member):
-    await interaction.response.defer(ephemeral=True)
-
+async def _team_leader_promote(interaction: discord.Interaction, member: discord.Member) -> None:
+    """Promote a member of your team to leader (leader only, with a confirmation). Used by
+    /changeteamsettings; the interaction has already been deferred there."""
     db = load_db()
     team_key = find_team_by_leader(db["teams"], interaction.user.id)
     if not team_key:
@@ -9168,18 +8787,9 @@ async def leaderpromote(interaction: discord.Interaction, member: discord.Member
     )
 
 
-@bot.tree.command(
-    name="staffleaderpromote",
-    description="(Staff) Promote a member to leader of the specified team",
-)
-@app_commands.describe(team="Team to update", user="The member to promote to leader")
-async def staffleaderpromote(interaction: discord.Interaction, team: str, user: discord.Member):
-    await interaction.response.defer(ephemeral=True)
-
-    if not has_staff_role(interaction.user):
-        await interaction.followup.send("You don't have permission to use this command.", ephemeral=True)
-        return
-
+async def _staff_leader_promote(interaction: discord.Interaction, team: str, user: discord.Member) -> None:
+    """Promote a member to leader of the specified team. Used by /staffchangesetting (which
+    has already deferred and checked permissions)."""
     db = load_db()
     team_key = find_team_key_ci(db["teams"], team)
     if not team_key:
@@ -9214,7 +8824,6 @@ async def staffleaderpromote(interaction: discord.Interaction, team: str, user: 
             pass
 
 
-staffleaderpromote.autocomplete("team")(team_name_autocomplete)
 
 
 # ---------- Giveaway slash command ----------
@@ -9544,58 +9153,6 @@ async def sendtournament(interaction: discord.Interaction, teams: str):
 
 
 sendtournament.autocomplete("teams")(multi_team_autocomplete)
-
-
-@bot.tree.command(
-    name="deletetournamentsignups",
-    description="(Staff) Delete the tournament sign-up message from every team channel that has one",
-)
-async def deletetournamentsignups(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-
-    if not has_staff_role(interaction.user):
-        await interaction.followup.send("You don't have permission to use this command.", ephemeral=True)
-        return
-
-    db = load_db()
-    teams_with_signup = {
-        team_key: info for team_key, info in db["teams"].items() if info.get("tournament_message_id")
-    }
-    if not teams_with_signup:
-        await interaction.followup.send("No teams currently have a tournament sign-up message posted.", ephemeral=True)
-        return
-
-    deleted = []
-    failed = []
-    for team_key, info in teams_with_signup.items():
-        channel = interaction.guild.get_channel(info.get("channel_id"))
-        message_id = info.get("tournament_message_id")
-
-        if channel is not None:
-            try:
-                msg = await channel.fetch_message(message_id)
-                await msg.delete()
-            except discord.NotFound:
-                pass  # already gone — still clean up the DB reference below
-            except discord.HTTPException:
-                failed.append(team_key)
-                continue
-
-        info["tournament_message_id"] = None
-        deleted.append(team_key)
-
-    save_db(db)
-    await backup_db_to_log_channel()
-
-    result = (
-        f"🗑️ Deleted the sign-up message from {len(deleted)} team channel(s): {', '.join(deleted)}."
-        if deleted
-        else "No sign-up messages were deleted."
-    )
-    if failed:
-        result += f"\n⚠️ Couldn't delete for: {', '.join(failed)} — check the bot's permissions there."
-    result += "\nThey won't be re-stuck until posted again from the tournament panel dropdown."
-    await interaction.followup.send(result, ephemeral=True)
 
 
 # ---------- Question of the Day ----------
@@ -11091,7 +10648,7 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 # ADVENT_PRIZES (1-24 Dec, one door per person per day). Claims live in the events database
 # (events_data.json, already backed up to EVENT_LOG_CHANNEL_ID). A prize with a "role_id" is
 # given automatically; every other prize is announced to staff in ADVENT_STAFF_CHANNEL_ID so
-# they can hand it out. Post the calendar in any channel with /postadventcalendar (staff).
+# they can hand it out. (Its post command was removed; the existing message and button keep working.)
 # ============================================================
 try:
     ADVENT_TZ = ZoneInfo("Europe/London")   # doors open at midnight UK time
@@ -11259,21 +10816,6 @@ class AdventCalendarView(discord.ui.View):
             embed=_advent_embed(f"📅 Your Advent Calendar — {len(claims)}/{ADVENT_LAST_DAY} opened", description[:4000]),
             ephemeral=True,
         )
-
-
-@bot.tree.command(name="postadventcalendar", description="(Staff) Post the advent calendar in this channel")
-async def postadventcalendar(interaction: discord.Interaction):
-    if not has_staff_role(interaction.user):
-        await interaction.response.send_message("You don't have permission to use this command.", ephemeral=True)
-        return
-    embed = _advent_embed(
-        "🎄 Advent Calendar",
-        "Press the button **once a day** from **1 to 24 December** to open that day's door — "
-        "every door hides a random prize!\n\n"
-        "Doors open at midnight UK time.",
-    )
-    await interaction.channel.send(embed=embed, view=AdventCalendarView())
-    await interaction.response.send_message("✅ Advent calendar posted.", ephemeral=True)
 
 
 # ---------- /pickrandomteams ----------
