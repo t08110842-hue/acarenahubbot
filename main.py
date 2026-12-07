@@ -7893,8 +7893,77 @@ def queue_message_log(message: discord.Message) -> None:
     _message_log_queue.put_nowait(message)
 
 
+# ---------- /cursemember: delete every message a cursed user sends ----------
+CURSED_DB_FILE = "cursed_members.json"
+
+
+def _load_cursed_members() -> set:
+    data = _load_json_file(CURSED_DB_FILE)
+    ids = data.get("user_ids", []) if isinstance(data, dict) else []
+    try:
+        return {int(i) for i in ids}
+    except (TypeError, ValueError):
+        return set()
+
+
+cursed_member_ids: set = _load_cursed_members()
+
+
+def _save_cursed_members() -> None:
+    _atomic_write_json(CURSED_DB_FILE, {"user_ids": sorted(cursed_member_ids)})
+
+
+@bot.tree.command(name="cursemember", description="(Staff) Curse a member: every message they send gets deleted")
+@app_commands.describe(
+    user="The member to curse (or to free)",
+    enabled="True to curse them (default), False to lift the curse",
+)
+async def cursemember(interaction: discord.Interaction, user: discord.Member, enabled: bool = True):
+    await interaction.response.defer(ephemeral=True)
+
+    if not has_staff_role(interaction.user):
+        await interaction.followup.send("You don't have permission to use this command.", ephemeral=True)
+        return
+
+    if enabled:
+        if user.bot:
+            await interaction.followup.send("You can't curse a bot.", ephemeral=True)
+            return
+        if user.id == interaction.user.id:
+            await interaction.followup.send("You can't curse yourself.", ephemeral=True)
+            return
+        if has_staff_role(user):
+            await interaction.followup.send("You can't curse a staff member.", ephemeral=True)
+            return
+        if user.id in cursed_member_ids:
+            await interaction.followup.send(f"{user.mention} is already cursed.", ephemeral=True)
+            return
+        cursed_member_ids.add(user.id)
+        _save_cursed_members()
+        await interaction.followup.send(
+            f"\U0001F480 {user.mention} is cursed — every message they send will be deleted. "
+            f"Lift it with `/cursemember user:{user.display_name} enabled:False`.",
+            ephemeral=True,
+        )
+    else:
+        if user.id not in cursed_member_ids:
+            await interaction.followup.send(f"{user.mention} isn't cursed.", ephemeral=True)
+            return
+        cursed_member_ids.discard(user.id)
+        _save_cursed_members()
+        await interaction.followup.send(f"{user.mention} is no longer cursed.", ephemeral=True)
+
+
 @bot.event
 async def on_message(message: discord.Message):
+    # Cursed members (/cursemember): delete everything they send, before anything else runs.
+    if message.guild is not None and message.author.id in cursed_member_ids:
+        try:
+            await message.delete()
+        except discord.HTTPException:
+            pass
+        return
+
     # Doxxing protection runs first: a message removed for personal info must not be mirrored
     # into the message logs below (that would just re-publish it).
     if await check_doxxing(message):
