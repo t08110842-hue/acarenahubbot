@@ -54,6 +54,7 @@ SUPPORT_TICKET_CHANNEL_ID = 1542648891147558993  # the support ticket panel is p
 TICKET_PING_ROLE_ID = 1528224254896771132        # pinged (alongside the opener) whenever a new ticket thread is opened
 TICKET_LOG_CHANNEL_ID = 1533595017438826646       # ticket numbers/records JSON "database" message lives here
 TICKET_CLOSE_ROLE_ID = 1528142703727083691        # holders of this role can close any ticket, same as staff
+ARENA_PREMIUM_PANEL_CHANNEL_ID = 1579621585281876091  # the purchase panel is posted here once (never re-sent on restart)
 ARENA_PREMIUM_PURCHASE_URL = os.environ.get("ARENA_PREMIUM_PURCHASE_URL", "https://ac-arena-hub.mysellauth.com/").strip()  # your SellAuth store/product link (set as an env var)
 INVITE_TRACKER_CHANNEL_ID = 1528160701955313722   # channel where the Invite Tracker app posts join/leave messages
 INVITE_LOG_CHANNEL_ID = 1535819132287717476       # /syncinvites and the live listener keep an auto-updated JSON "database" message here
@@ -8600,19 +8601,45 @@ class BuyArenaPremiumView(discord.ui.LayoutView):
         self.add_item(discord.ui.Container(*children))
 
 
-@bot.tree.command(name="buyarenapremium", description="Show how to purchase Arena Premium")
-async def buyarenapremium(interaction: discord.Interaction):
+_ARENA_PREMIUM_PANEL_MARKER = "Purchase Arena Premium"
+_arena_premium_panel_lock = asyncio.Lock()
+
+
+def _component_text(comp) -> str:
+    """Recursively collects the text of a (Components V2) message component tree."""
+    parts = []
+    content = getattr(comp, "content", None)
+    if isinstance(content, str):
+        parts.append(content)
+    for child in getattr(comp, "children", None) or []:
+        parts.append(_component_text(child))
+    return "\n".join(parts)
+
+
+async def post_arena_premium_panel_if_missing() -> None:
+    """Posts the Arena Premium purchase card in its channel only if the bot hasn't already
+    put one there. Runs on startup, but checks the channel's history first, so restarts,
+    redeploys and gateway reconnects never re-send it. Delete the message to have the bot
+    post a fresh one on its next start."""
     if not ARENA_PREMIUM_PURCHASE_URL.startswith(("http://", "https://")):
-        await interaction.response.send_message(
-            "The purchase link isn't configured yet. Set the `ARENA_PREMIUM_PURCHASE_URL` environment "
-            "variable to your SellAuth store link and restart the bot.",
-            ephemeral=True,
-        )
+        print("[WARN] ARENA_PREMIUM_PURCHASE_URL isn't a valid link; not posting the purchase panel.")
         return
-    icon_url = interaction.guild.icon.url if interaction.guild and interaction.guild.icon else None
-    await interaction.response.send_message(
-        view=BuyArenaPremiumView(ARENA_PREMIUM_PURCHASE_URL, icon_url), ephemeral=True
-    )
+
+    async with _arena_premium_panel_lock:
+        channel = bot.get_channel(ARENA_PREMIUM_PANEL_CHANNEL_ID) or await bot.fetch_channel(ARENA_PREMIUM_PANEL_CHANNEL_ID)
+
+        async for msg in channel.history(limit=100):
+            if msg.author.id != bot.user.id:
+                continue
+            # Already posted: either its text matches, or it's any component message from us
+            # (deliberately generous, so a parsing quirk can never cause a re-send loop).
+            text = "\n".join(_component_text(c) for c in msg.components)
+            if _ARENA_PREMIUM_PANEL_MARKER in text or msg.components:
+                return
+
+        guild = getattr(channel, "guild", None)
+        icon_url = guild.icon.url if guild and guild.icon else None
+        await channel.send(view=BuyArenaPremiumView(ARENA_PREMIUM_PURCHASE_URL, icon_url))
 
 
 @bot.tree.command(
@@ -11387,6 +11414,10 @@ async def on_ready():
         await post_tournament_panel_if_missing()
     except discord.HTTPException as e:
         print(f"Failed to refresh tournament panel: {e}")
+    try:
+        await post_arena_premium_panel_if_missing()
+    except Exception as e:
+        print(f"Failed to post the Arena Premium purchase panel: {e}")
     try:
         await ensure_tournament_stickies()
     except Exception as e:
