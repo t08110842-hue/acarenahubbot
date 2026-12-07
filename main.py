@@ -44,8 +44,8 @@ LOG_CHANNEL_ID = 1528147225799037008       # legacy combined database channel �
                                             # old data can be migrated into the two channels above
 REFERENCE_ROLE_ID = 1528009686509420616    # team roles are kept positioned just above this role
 STAFF_ROLE_ID = 1528009567219224616        # only holders of this role can use staff team-management commands
-PREMIUM_ROLE_ID = 1528139462159106059      # gates /premiumteamsettings; premium team roles are kept above this role
-PREMIUM_ROLE_ID_2 = 1529805001088569384    # a second role that also grants premium access
+PREMIUM_ROLE_ID = 1528139462159106059      # no longer grants premium access; only used as a position marker (premium team roles are kept above this role)
+PREMIUM_ROLE_ID_2 = 1529805001088569384    # THE premium role (given on purchase): gates /premiumteamsettings and premium team styling
 TEAM_LEADER_ROLE_ID = 1528445357317423135  # granted to every team leader, current and future
 TEAM_CO_LEADER_ROLE_ID = 1543045614319968266  # granted to a team's co-leader (see /setcoleader), removed once they no longer hold that slot
 MAX_TEAM_MEMBERS = 12                      # includes the leader
@@ -54,6 +54,7 @@ SUPPORT_TICKET_CHANNEL_ID = 1542648891147558993  # the support ticket panel is p
 TICKET_PING_ROLE_ID = 1528224254896771132        # pinged (alongside the opener) whenever a new ticket thread is opened
 TICKET_LOG_CHANNEL_ID = 1533595017438826646       # ticket numbers/records JSON "database" message lives here
 TICKET_CLOSE_ROLE_ID = 1528142703727083691        # holders of this role can close any ticket, same as staff
+ARENA_PREMIUM_PURCHASE_URL = os.environ.get("ARENA_PREMIUM_PURCHASE_URL", "https://ac-arena-hub.mysellauth.com/").strip()  # your SellAuth store/product link (set as an env var)
 INVITE_TRACKER_CHANNEL_ID = 1528160701955313722   # channel where the Invite Tracker app posts join/leave messages
 INVITE_LOG_CHANNEL_ID = 1535819132287717476       # /syncinvites and the live listener keep an auto-updated JSON "database" message here
 TOURNAMENT_PANEL_CHANNEL_ID = 1528515043992404150  # the tournament team-select panel is posted/refreshed here
@@ -1173,8 +1174,18 @@ def has_staff_role(member: discord.Member) -> bool:
     return any(role.id == STAFF_ROLE_ID for role in member.roles)
 
 
+def _is_premium_granting_role(role: discord.Role) -> bool:
+    # Premium is purchase-only: only PREMIUM_ROLE_ID_2 grants it, and the server's Booster
+    # role never counts.
+    return role.id == PREMIUM_ROLE_ID_2 and not role.is_premium_subscriber()
+
+
+def member_has_premium_role(member: discord.Member) -> bool:
+    return any(_is_premium_granting_role(role) for role in member.roles)
+
+
 def has_premium_access(member: discord.Member) -> bool:
-    return any(role.id in (PREMIUM_ROLE_ID, PREMIUM_ROLE_ID_2, STAFF_ROLE_ID) for role in member.roles)
+    return member_has_premium_role(member) or has_staff_role(member)
 
 
 async def safe_edit_original_response(interaction: discord.Interaction, content: str, view=None) -> None:
@@ -6411,7 +6422,7 @@ async def activitychart(interaction: discord.Interaction):
     premium_team_count = 0
     for info in teams.values():
         leader = guild.get_member(info.get("leader_id"))
-        if leader and any(r.id in (PREMIUM_ROLE_ID, PREMIUM_ROLE_ID_2) for r in leader.roles):
+        if leader and member_has_premium_role(leader):
             premium_team_count += 1
 
     # Size distribution relative to the member cap, so staff can see at a glance whether
@@ -8357,7 +8368,7 @@ async def disable_team_premium(guild: discord.Guild, team_key: str, info: dict, 
 async def audit_premium_teams() -> None:
     """Startup pass: for every team with premium styling active, verifies the team leader
     still holds one of the premium-granting roles (PREMIUM_ROLE_ID / PREMIUM_ROLE_ID_2). If
-    they don't — e.g. they unboosted, lost the role, or left the server while the bot was
+    they don't — e.g. they lost the purchased role, or left the server while the bot was
     offline — downgrades the team back to default, same as the live on_member_update check
     below. This just catches anything missed while the bot wasn't running."""
     db = load_db()
@@ -8389,9 +8400,7 @@ async def audit_premium_teams() -> None:
             except discord.HTTPException:
                 leader = None  # left the server, or otherwise unresolvable — treat as no access
 
-        has_premium_role = leader is not None and any(
-            r.id in (PREMIUM_ROLE_ID, PREMIUM_ROLE_ID_2) for r in leader.roles
-        )
+        has_premium_role = leader is not None and member_has_premium_role(leader)
         if has_premium_role:
             continue
 
@@ -8413,10 +8422,10 @@ async def audit_premium_teams() -> None:
 
 @bot.event
 async def on_member_update(before: discord.Member, after: discord.Member):
-    had_premium_role = any(r.id in (PREMIUM_ROLE_ID, PREMIUM_ROLE_ID_2) for r in before.roles)
-    has_premium_role = any(r.id in (PREMIUM_ROLE_ID, PREMIUM_ROLE_ID_2) for r in after.roles)
+    had_premium_role = member_has_premium_role(before)
+    has_premium_role = member_has_premium_role(after)
     if not (had_premium_role and not has_premium_role):
-        return  # nothing relevant changed (covers losing a boost, since that also drops the role)
+        return  # nothing relevant changed
 
     db = load_db()
     team_key = find_team_by_leader(db["teams"], after.id)
@@ -8561,6 +8570,50 @@ async def syncinvites(interaction: discord.Interaction):
         ephemeral=True,
     )
 
+
+
+class BuyArenaPremiumView(discord.ui.LayoutView):
+    """Components V2 purchase card: title + perk list (with the server icon as a thumbnail),
+    a divider, and a link button out to the SellAuth store."""
+
+    def __init__(self, purchase_url: str, icon_url: str | None):
+        super().__init__(timeout=None)
+        text = discord.ui.TextDisplay(
+            "## Purchase Arena Premium\n"
+            "By purchasing Arena Premium, you get the following:\n"
+            "- An exclusive role\n"
+            "- Access to private channels\n"
+            "- Extra support from staff\n"
+            "- An exclusive command `/premiumteamsettings`\n"
+            "- Access to Arena Premium\n"
+            "- More stuff will be added over time!"
+        )
+        children: list = []
+        if icon_url:
+            children.append(discord.ui.Section(text, accessory=discord.ui.Thumbnail(icon_url)))
+        else:
+            children.append(text)
+        children.append(discord.ui.Separator())
+        children.append(discord.ui.ActionRow(
+            discord.ui.Button(label="Purchase", style=discord.ButtonStyle.link, url=purchase_url, emoji="\U0001F6D2")
+        ))
+        self.add_item(discord.ui.Container(*children))
+
+
+@bot.tree.command(name="buyarenapremium", description="Post the Arena Premium purchase panel (staff only)")
+async def buyarenapremium(interaction: discord.Interaction):
+    if not isinstance(interaction.user, discord.Member) or not has_staff_role(interaction.user):
+        await interaction.response.send_message("You don't have permission to use this command.", ephemeral=True)
+        return
+    if not ARENA_PREMIUM_PURCHASE_URL.startswith(("http://", "https://")):
+        await interaction.response.send_message(
+            "The purchase link isn't configured yet. Set the `ARENA_PREMIUM_PURCHASE_URL` environment "
+            "variable to your SellAuth store link and restart the bot.",
+            ephemeral=True,
+        )
+        return
+    icon_url = interaction.guild.icon.url if interaction.guild and interaction.guild.icon else None
+    await interaction.response.send_message(view=BuyArenaPremiumView(ARENA_PREMIUM_PURCHASE_URL, icon_url))
 
 
 @bot.tree.command(
