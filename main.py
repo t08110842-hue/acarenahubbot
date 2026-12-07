@@ -8600,11 +8600,8 @@ class BuyArenaPremiumView(discord.ui.LayoutView):
         self.add_item(discord.ui.Container(*children))
 
 
-@bot.tree.command(name="buyarenapremium", description="Post the Arena Premium purchase panel (staff only)")
+@bot.tree.command(name="buyarenapremium", description="Show how to purchase Arena Premium")
 async def buyarenapremium(interaction: discord.Interaction):
-    if not isinstance(interaction.user, discord.Member) or not has_staff_role(interaction.user):
-        await interaction.response.send_message("You don't have permission to use this command.", ephemeral=True)
-        return
     if not ARENA_PREMIUM_PURCHASE_URL.startswith(("http://", "https://")):
         await interaction.response.send_message(
             "The purchase link isn't configured yet. Set the `ARENA_PREMIUM_PURCHASE_URL` environment "
@@ -8613,7 +8610,9 @@ async def buyarenapremium(interaction: discord.Interaction):
         )
         return
     icon_url = interaction.guild.icon.url if interaction.guild and interaction.guild.icon else None
-    await interaction.response.send_message(view=BuyArenaPremiumView(ARENA_PREMIUM_PURCHASE_URL, icon_url))
+    await interaction.response.send_message(
+        view=BuyArenaPremiumView(ARENA_PREMIUM_PURCHASE_URL, icon_url), ephemeral=True
+    )
 
 
 @bot.tree.command(
