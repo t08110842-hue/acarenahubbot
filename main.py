@@ -8264,22 +8264,25 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
         print(f"[schedule-ping] Failed to remove role from {payload.user_id}: {e}")
 
 
+ARENA_PREMIUM_PANEL_TEXT = (
+    "## Purchase Arena Premium\n"
+    "By purchasing Arena Premium, you get the following:\n"
+    "- An exclusive role <@&1529805001088569384>\n"
+    "- An exclusive role icon for your team role\n"
+    "- An awesome gradient on your team role\n"
+    "- You get your team emoji available for Discord use\n"
+    "- A private channel\n"
+    "- More stuff will be added over time!"
+)
+
+
 class BuyArenaPremiumView(discord.ui.LayoutView):
     """Components V2 purchase card: title + perk list (with the server icon as a thumbnail),
     a divider, and a link button out to the SellAuth store."""
 
     def __init__(self, purchase_url: str, icon_url: str | None):
         super().__init__(timeout=None)
-        text = discord.ui.TextDisplay(
-            "## Purchase Arena Premium\n"
-            "By purchasing Arena Premium, you get the following:\n"
-            "- An exclusive role\n"
-            "- Access to private channels\n"
-            "- Extra support from staff\n"
-            "- An exclusive command `/premiumteamsettings`\n"
-            "- Access to Arena Premium\n"
-            "- More stuff will be added over time!"
-        )
+        text = discord.ui.TextDisplay(ARENA_PREMIUM_PANEL_TEXT)
         children: list = []
         if icon_url:
             children.append(discord.ui.Section(text, accessory=discord.ui.Thumbnail(icon_url)))
@@ -8319,18 +8322,34 @@ async def post_arena_premium_panel_if_missing() -> None:
     async with _arena_premium_panel_lock:
         channel = bot.get_channel(ARENA_PREMIUM_PANEL_CHANNEL_ID) or await bot.fetch_channel(ARENA_PREMIUM_PANEL_CHANNEL_ID)
 
+        guild = getattr(channel, "guild", None)
+        icon_url = guild.icon.url if guild and guild.icon else None
+
         async for msg in channel.history(limit=100):
             if msg.author.id != bot.user.id:
                 continue
             # Already posted: either its text matches, or it's any component message from us
             # (deliberately generous, so a parsing quirk can never cause a re-send loop).
             text = "\n".join(_component_text(c) for c in msg.components)
-            if _ARENA_PREMIUM_PANEL_MARKER in text or msg.components:
+            if _ARENA_PREMIUM_PANEL_MARKER in text:
+                # It's our panel. If its wording is out of date, edit it in place (no re-send).
+                if ARENA_PREMIUM_PANEL_TEXT not in text:
+                    try:
+                        await msg.edit(
+                            view=BuyArenaPremiumView(ARENA_PREMIUM_PURCHASE_URL, icon_url),
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        )
+                    except discord.HTTPException as e:
+                        print(f"Failed to update the Arena Premium purchase panel: {e}")
+                return
+            if msg.components:
                 return
 
-        guild = getattr(channel, "guild", None)
-        icon_url = guild.icon.url if guild and guild.icon else None
-        await channel.send(view=BuyArenaPremiumView(ARENA_PREMIUM_PURCHASE_URL, icon_url))
+        # allowed_mentions=none: the card mentions the premium role, which must render but never ping.
+        await channel.send(
+            view=BuyArenaPremiumView(ARENA_PREMIUM_PURCHASE_URL, icon_url),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
 
 @bot.tree.command(
