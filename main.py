@@ -54,6 +54,8 @@ SUPPORT_TICKET_CHANNEL_ID = 1542648891147558993  # the support ticket panel is p
 TICKET_PING_ROLE_ID = 1528224254896771132        # pinged (alongside the opener) whenever a new ticket thread is opened
 TICKET_LOG_CHANNEL_ID = 1533595017438826646       # ticket numbers/records JSON "database" message lives here
 TICKET_CLOSE_ROLE_ID = 1528142703727083691        # holders of this role can close any ticket, same as staff
+PREMIUM_PURCHASE_ALERT_CHANNEL_ID = 1528007337699311743  # where the "someone bought Arena Premium" alert is sent
+PREMIUM_PURCHASE_ALERT_TARGET_ID = 1429110753683832985   # role OR user pinged by that alert (resolved at runtime)
 ARENA_PREMIUM_PANEL_CHANNEL_ID = 1579621585281876091  # the purchase panel is posted here once (never re-sent on restart)
 ARENA_PREMIUM_PURCHASE_URL = os.environ.get("ARENA_PREMIUM_PURCHASE_URL", "https://ac-arena-hub.mysellauth.com/").strip()  # your SellAuth store/product link (set as an env var)
 INVITE_TRACKER_CHANNEL_ID = 1528160701955313722   # channel where the Invite Tracker app posts join/leave messages
@@ -8421,10 +8423,35 @@ async def audit_premium_teams() -> None:
         print(f"Downgraded premium styling for {downgraded} team(s) whose leader no longer has a premium role.")
 
 
+async def _announce_premium_purchase(member: discord.Member) -> None:
+    """Pings the owner in the alert channel when someone is given the premium role."""
+    channel = bot.get_channel(PREMIUM_PURCHASE_ALERT_CHANNEL_ID) or await bot.fetch_channel(PREMIUM_PURCHASE_ALERT_CHANNEL_ID)
+    role = member.guild.get_role(PREMIUM_PURCHASE_ALERT_TARGET_ID)
+    if role is not None:
+        mention = role.mention
+        allowed = discord.AllowedMentions(everyone=False, users=False, roles=[role])
+    else:
+        mention = f"<@{PREMIUM_PURCHASE_ALERT_TARGET_ID}>"
+        allowed = discord.AllowedMentions(
+            everyone=False, roles=False, users=[discord.Object(id=PREMIUM_PURCHASE_ALERT_TARGET_ID)]
+        )
+    await channel.send(
+        f"{mention} Someone has bought Arena Premium! ({member.mention})",
+        allowed_mentions=allowed,
+    )
+
+
 @bot.event
 async def on_member_update(before: discord.Member, after: discord.Member):
     had_premium_role = member_has_premium_role(before)
     has_premium_role = member_has_premium_role(after)
+
+    if has_premium_role and not had_premium_role:
+        try:
+            await _announce_premium_purchase(after)
+        except discord.HTTPException as e:
+            print(f"Failed to send the premium purchase alert: {e}")
+
     if not (had_premium_role and not has_premium_role):
         return  # nothing relevant changed
 
